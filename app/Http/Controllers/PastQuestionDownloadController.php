@@ -8,8 +8,8 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
 use App\Exports\PastQuestionsExport;
-use Maatwebsite\Excel\Facades\Excel;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Maatwebsite\Excel\Facades\Excel;
 
 class PastQuestionDownloadController extends Controller
 {
@@ -162,7 +162,7 @@ class PastQuestionDownloadController extends Controller
                 return back()->with('error', 'More than 1,000 questions matched. Narrow your filters or use Excel/CSV.');
             }
             $questions = $query->orderBy('question_no')->get();
-            return Pdf::loadView('admin.past-questions-print', [
+            return Pdf::loadView('questions.past-questions-print', [
                 'questions' => $questions,
                 'filters' => $values,
                 'isSinglePage' => $values['question_type'] === 'singlepage',

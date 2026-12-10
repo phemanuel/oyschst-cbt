@@ -2423,7 +2423,7 @@ document.addEventListener('DOMContentLoaded', function() {
     report('');
     $('#downloadQuestionPassword').val('');
     $('#downloadQuestionPasswordForm')[0].reset();
-    verified = false;
+    verified = false; 
     if (pending) pending.abort();
     $('#downloadQuestionGate').show();
     $('#downloadQuestionFilters').hide();

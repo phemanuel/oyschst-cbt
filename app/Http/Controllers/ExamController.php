@@ -312,217 +312,160 @@ class ExamController extends Controller
         }
     }
 
+        /**
+     * Start an objective examination with a question/answer snapshot from one
+     * unambiguous question bank. Replace the existing cbtObjective() method.
+     * Does not modify existing attempts or reset saved student answers.
+     */
     public function cbtObjective($id)
     {
-        $collegeSetup = CollegeSetup::first();
-        $softwareVersion = SoftwareVersion::first();
-        $studentData = StudentAdmission::where('id', $id)->first();
+        $studentData = StudentAdmission::findOrFail($id);
+
         $examSetting = ExamSetting::where('department', $studentData->department)
-                        ->where('level', $studentData->level)
-                        ->first();                        
+            ->where('level', $studentData->level)
+            ->firstOrFail();
 
-        //--setup student cbt data
-            $noOfQuestions = $examSetting->no_of_qst;
-            $uploadNoOfQuestions = $examSetting->upload_no_of_qst;
-            $studentName = $studentData->surname . " " . $studentData->first_name . " " . $studentData->other_name;
-            $studentNo = $studentData->admission_no;
-            $department = $studentData->department;
-            $level = $studentData->level;
-            $course = $examSetting->course;
-            $examCategory = $examSetting->exam_category;
-            $examMode = $examSetting->exam_mode;
-            $examType = $examSetting->exam_type;            
-            $session1 = $examSetting->session1;  
-            $semester = $examSetting->semester;  
-            $examViewType = $examSetting->exam_view_type;                    
+        $noOfQuestions = (int) $examSetting->no_of_qst;
+        $uploadNoOfQuestions = (int) $examSetting->upload_no_of_qst;
 
-            // Generate a random set of numbers representing the questions
-            $questionNumbers = range(1, $uploadNoOfQuestions);
-            shuffle($questionNumbers);
-            $randomizedQuestions = array_slice($questionNumbers, 0, $noOfQuestions);
+        if ($noOfQuestions < 1 || $noOfQuestions > $uploadNoOfQuestions) {
+            return back()->with('error', 'Invalid examination question count. Contact the administrator.');
+        }
 
-            $studentDataExist = CbtEvaluation::where('studentno', $studentData->admission_no)
-            ->where('exam_mode', $examMode)
-            ->where('exam_type', $examType)
-            ->where('exam_category', $examCategory)
-            ->where('department', $department)
-            ->where('level', $level)
-            ->where('semester', $semester)
-            ->where('course', $course)
-            ->where('noofquestion', $noOfQuestions)
-            ->first();
-            if($studentDataExist){
-                return redirect()->route('cbt-continue', ['id' => $studentData->id]);
+        if (!in_array($examSetting->exam_view_type, ['Single-Page', 'Multi-Page'], true)) {
+            return back()->with('error', 'Unsupported examination display type.');
+        }
+
+        $criteria = [
+            'session1'       => $examSetting->session1,
+            'studentno'      => $studentData->admission_no,
+            'department'     => $examSetting->department,
+            'level'          => $examSetting->level,
+            'semester'       => $examSetting->semester,
+            'course'         => $examSetting->course,
+            'exam_mode'      => $examSetting->exam_mode,
+            'exam_type'      => $examSetting->exam_type,
+            'exam_category'  => $examSetting->exam_category,
+            'noofquestion'   => $noOfQuestions,
+        ];
+
+        // Never silently recreate or reshuffle an attempt that already exists.
+        $existing = CbtEvaluation::where($criteria)->first();
+        if ($existing) {
+            return redirect()->route('cbt-continue', ['id' => $studentData->id]);
+        }
+        if (CbtEvaluation1::where($criteria)->exists() || CbtEvaluation2::where($criteria)->exists()) {
+            return back()->with('error', 'An incomplete examination record exists. Ask the administrator to review it; no data was overwritten.');
+        }
+
+        $questionModel = $examSetting->exam_view_type === 'Single-Page'
+            ? QuestionSingle::class
+            : Question::class;
+
+        // Identical identifying filters must be used for BOTH question and answer.
+        // Do not generate synthetic 1..N question numbers: use actual bank rows.
+        $questionRows = $questionModel::query()
+            ->where('session1', $examSetting->session1)
+            ->where('department', $examSetting->department)
+            ->where('level', $examSetting->level)
+            ->where('semester', $examSetting->semester)
+            ->where('course', $examSetting->course)
+            ->where('exam_mode', $examSetting->exam_mode)
+            ->where('exam_type', $examSetting->exam_type)
+            ->where('exam_category', $examSetting->exam_category)
+            ->where('upload_no_of_qst', $uploadNoOfQuestions)
+            ->where('no_of_qst', $noOfQuestions)
+            ->get(['question_no', 'answer']);
+
+        $duplicateNos = $questionRows->groupBy('question_no')
+            ->filter(function ($rows) { return $rows->count() > 1; })
+            ->keys();
+
+        if ($duplicateNos->isNotEmpty()) {
+            return back()->with('error', 'Duplicate question numbers in the selected question bank: ' . $duplicateNos->implode(', ') . '. Correct the bank before starting the exam.');
+        }
+
+        if ($questionRows->count() < $noOfQuestions) {
+            return back()->with('error', 'Not enough questions in the selected question bank (' . $questionRows->count() . ' available; ' . $noOfQuestions . ' required).');
+        }
+
+        $selected = $questionRows->shuffle()->take($noOfQuestions)->values();
+        foreach ($selected as $question) {
+            if (!is_numeric($question->question_no) || (int) $question->question_no < 1 || trim((string) $question->answer) === '') {
+                return back()->with('error', 'A selected question has an invalid question number or missing correct answer. Fix the question bank first.');
             }
-            // Create or update the student record
-            $student = CbtEvaluation::firstOrCreate([
-                'session1' => $session1,
-                'studentname' => $studentName,
-                'studentno' => $studentNo,
-                'department' => $department,
-                'level' => $level,
-                'course' => $course,
-                'exam_category' => $examCategory,
-                'exam_mode' => $examMode,
-                'exam_type' => $examType,
-                'semester' => $semester,
-                'correct' => 0,
-                'wrong' => 0,
-                'minute' => $examSetting->duration * 60,
-                'hour' => $examSetting->duration,
-                'pageno' => 1,
-                'msgstatus' => 0,
-                'examdate' => date('Y-m-d H:i:s'),
-                'starttime' => now(),
-                'endtime' => now(),
-                'noofquestion' => $noOfQuestions,
-                'examstatus' => 1,
-               
-            ]);
-            // Save the shuffled question numbers along with the student record
-            foreach ($randomizedQuestions as $index => $questionNumber) {
-                $field = 'A' . ($index + 1); // Generate field name like A1, A2, A3, etc.
-                $student->{$field} = $questionNumber;
-            }
-            // Save the changes
-            $student->save();
+        }
 
-            $studentDataExist1 = CbtEvaluation1::where('studentno', $studentData->admission_no)
-            ->where('exam_mode', $examMode)
-            ->where('exam_type', $examType)
-            ->where('exam_category', $examCategory)
-            ->where('department', $department)
-            ->where('level', $level)
-            ->where('semester', $semester)
-            ->where('course', $course)
-            ->where('noofquestion', $noOfQuestions)
-            ->first();
-            if($studentDataExist1){
-                return redirect()->back();
-            }
-            //---Save answers of the shuffled questions----
-            $student1 = CbtEvaluation1::firstOrCreate([
-                'session1' => $session1,
-                'studentname' => $studentName,
-                'studentno' => $studentNo,
-                'department' => $department,
-                'level' => $level,
-                'course' => $course,
-                'exam_category' => $examCategory,
-                'exam_mode' => $examMode,
-                'exam_type' => $examType,
-                'semester' => $semester,
-                'correct' => 0,
-                'wrong' => 0,
-                'minute' => $examSetting->duration * 60,
-                'hour' => $examSetting->duration,
-                'pageno' => 1,
-                'msgstatus' => 0,
-                'examdate' => date('Y-m-d H:i:s'),
-                'starttime' => now(),
-                'endtime' => now(),
-                'noofquestion' => $noOfQuestions,
-                
-            ]);
-            
-            if($examSetting->exam_view_type == 'Multi-Page'){
-                //----Save answers for all the questions ----                   
-            foreach ($randomizedQuestions as $index => $questionNumber) {
-                // Retrieve answer for the current question number and exam mode
-                $answer = Question::where('question_no', $questionNumber)
-                    ->where('exam_mode', $examMode)
-                    ->where('exam_type', $examType)
-                    ->where('exam_category', $examCategory)
-                    ->where('department', $department)
-                    ->where('level', $level)
-                    ->where('semester', $semester)
-                    ->where('course', $course)
-                    ->where('no_of_qst', $noOfQuestions)
-                    ->value('answer');
+        $common = [
+            'session1'       => $examSetting->session1,
+            'studentname'    => trim($studentData->surname . ' ' . $studentData->first_name . ' ' . $studentData->other_name),
+            'studentno'      => $studentData->admission_no,
+            'department'     => $examSetting->department,
+            'level'          => $examSetting->level,
+            'course'         => $examSetting->course,
+            'exam_category'  => $examSetting->exam_category,
+            'exam_mode'      => $examSetting->exam_mode,
+            'exam_type'      => $examSetting->exam_type,
+            'semester'       => $examSetting->semester,
+            'correct'        => 0,
+            'wrong'          => 0,
+            'minute'         => (int) $examSetting->duration * 60,
+            'hour'           => $examSetting->duration,
+            'pageno'         => 1,
+            'msgstatus'      => 0,
+            'examdate'       => now(),
+            'starttime'      => now(),
+            'endtime'        => now(),
+            'noofquestion'   => $noOfQuestions,
+        ];
 
-                // If answer is found, save it in the corresponding field in CbtEvaluation1 model
-                if ($answer !== null) {
-                    $field = 'OK' . ($index + 1); // Generate field name like OK1, OK2, OK3, etc.
-                    $student1->{$field} = $answer;
+        try {
+            $state = DB::transaction(function () use ($criteria, $common, $selected) {
+                // Recheck within transaction. A database unique index is additionally
+                // recommended to prevent simultaneous duplicate attempts.
+                if (CbtEvaluation::where($criteria)->exists()) return 'existing';
+                if (CbtEvaluation1::where($criteria)->exists() || CbtEvaluation2::where($criteria)->exists()) {
+                    return 'partial';
                 }
-            }
 
-            // Save the changes in CbtEvaluation1 model
-            $student1->save();
-            }
-            elseif($examSetting->exam_view_type == 'Single-Page'){
-                //----Save answers for all the questions ----                   
-            foreach ($randomizedQuestions as $index => $questionNumber) {
-                // Retrieve answer for the current question number and exam mode
-                $answer = QuestionSingle::where('question_no', $questionNumber)
-                    ->where('exam_mode', $examMode)
-                    ->where('exam_type', $examType)
-                    ->where('exam_category', $examCategory)
-                    ->where('department', $department)
-                    ->where('level', $level)
-                    ->where('semester', $semester)
-                    ->where('course', $course)
-                    ->where('no_of_qst', $noOfQuestions)
-                    ->value('answer');
+                $evaluation = new CbtEvaluation();
+                $answerKey  = new CbtEvaluation1();
+                $responses  = new CbtEvaluation2();
 
-                // If answer is found, save it in the corresponding field in CbtEvaluation1 model
-                if ($answer !== null) {
-                    $field = 'OK' . ($index + 1); // Generate field name like OK1, OK2, OK3, etc.
-                    $student1->{$field} = $answer;
+                foreach ($common as $column => $value) {
+                    $evaluation->{$column} = $value;
+                    $answerKey->{$column} = $value;
+                    $responses->{$column} = $value;
                 }
-            }
+                $evaluation->examstatus = 1;
 
-            // Save the changes in CbtEvaluation1 model
-            $student1->save();
-            }
+                foreach ($selected as $index => $question) {
+                    $slot = $index + 1;
+                    $evaluation->{'A' . $slot} = (int) $question->question_no;
+                    $answerKey->{'OK' . $slot} = trim((string) $question->answer);
+                    $responses->{'OK' . $slot} = '';
+                }
 
-            $studentDataExist2 = CbtEvaluation2::where('studentno', $studentData->admission_no)
-            ->where('exam_mode', $examMode)
-            ->where('exam_type', $examType)
-            ->where('exam_category', $examCategory)
-            ->where('department', $department)
-            ->where('level', $level)
-            ->where('semester', $semester)
-            ->where('course', $course)
-            ->where('noofquestion', $noOfQuestions)
-            ->first();
-            if($studentDataExist2){
-                return redirect()->back();
-            }
-            //-----Save dummy answers for the student----------
-            $student2 = CbtEvaluation2::firstOrCreate([
-                'session1' => $session1,
-                'studentname' => $studentName,
-                'studentno' => $studentNo,
-                'department' => $department,
-                'level' => $level,
-                'course' => $course,
-                'exam_category' => $examCategory,
-                'exam_mode' => $examMode,
-                'exam_type' => $examType,
-                'semester' => $semester,
-                'correct' => 0,
-                'wrong' => 0,
-                'minute' => $examSetting->duration * 60,
-                'hour' => $examSetting->duration,
-                'pageno' => 1,
-                'msgstatus' => 0,
-                'examdate' => date('Y-m-d H:i:s'),
-                'starttime' => now(),
-                'endtime' => now(),
-                'noofquestion' => $noOfQuestions,
-                
+                $evaluation->save();
+                $answerKey->save();
+                $responses->save();
+                return 'created';
+            });
+        } catch (\Throwable $exception) {
+            Log::error('CBT initialization failed', [
+                'student_id' => $studentData->id,
+                'message' => $exception->getMessage(),
             ]);
+            return back()->with('error', 'Unable to initialize the examination. No partial attempt was saved. Contact the administrator.');
+        }
 
-            foreach ($randomizedQuestions as $index => $questionNumber) {
-                $field = 'OK' . ($index + 1); // Generate field name like A1, A2, A3, etc.
-                $student2->{$field} = "";
-            }
-            // Save the changes in CbtEvaluation1 model
-            $student2->save();
-            $pageNo = 1;            
-            return redirect()->to(route('cbt-page', ['id' => $studentData->id]));
-
+        if ($state === 'partial') {
+            return back()->with('error', 'Incomplete examination records exist. Ask the administrator to inspect them; no records were overwritten.');
+        }
+        if ($state === 'existing') {
+            return redirect()->route('cbt-continue', ['id' => $studentData->id]);
+        }
+        return redirect()->route('cbt-page', ['id' => $studentData->id]);
     }
 
     //--Page 1
@@ -1810,7 +1753,11 @@ class ExamController extends Controller
                 $studentAnswer = strtoupper(trim($studentAnswers->$studentOption ?? ''));
                 $correctAnswer = strtoupper(trim($correctAnswers->$studentOption ?? ''));
 
-                if ($studentAnswer === $correctAnswer) {
+                if (
+                    $studentAnswer !== '' &&
+                    $correctAnswer !== '' &&
+                    $studentAnswer === $correctAnswer
+                ) {
                     $correctCount++;
                 }
             }
@@ -2554,76 +2501,147 @@ class ExamController extends Controller
         return back()->with('success', "{$computed} students computed successfully. {$skipped} skipped.");
     } 
 
+    
     private function computeStudentResultOptimized(
         $studentData,
         $questionSetting,
         $questions,
         $noOfQuestions
-    )
+    ) {
+        return DB::transaction(function () use (
+            $studentData,
+            $questionSetting,
+            $questions,
+            $noOfQuestions
+        ) {
 
-    {
-        $cbtEvaluation = CbtEvaluation::where('studentno', $studentData->admission_no)
-            ->where('session1', $questionSetting->session1)
-            ->where('department', $questionSetting->department)
-            ->where('level', $questionSetting->level)
-            ->where('semester', $questionSetting->semester)
-            ->where('course', $questionSetting->course)
-            ->where('exam_mode', $questionSetting->exam_mode)
-            ->where('exam_type', $questionSetting->exam_type)
-            ->where('exam_category', $questionSetting->exam_category)
-            ->where('noofquestion', $noOfQuestions)
-            ->first();
+            // Common examination identity
+            $conditions = [
+                'studentno'     => $studentData->admission_no,
+                'session1'      => $questionSetting->session1,
+                'department'    => $questionSetting->department,
+                'level'         => $questionSetting->level,
+                'semester'      => $questionSetting->semester,
+                'course'        => $questionSetting->course,
+                'exam_mode'     => $questionSetting->exam_mode,
+                'exam_type'     => $questionSetting->exam_type,
+                'exam_category' => $questionSetting->exam_category,
+                'noofquestion'  => $noOfQuestions,
+            ];
 
-        if (!$cbtEvaluation) {
-            return false;
-        }
+            // 1. Retrieve randomized questions
+            $cbtEvaluation = CbtEvaluation::where($conditions)
+                ->lockForUpdate()
+                ->first();
 
-        $studentAnswers = CbtEvaluation2::where('studentno', $studentData->admission_no)
-            ->where('session1', $questionSetting->session1)
-            ->where('department', $questionSetting->department)
-            ->where('level', $questionSetting->level)
-            ->where('semester', $questionSetting->semester)
-            ->where('course', $questionSetting->course)
-            ->where('exam_mode', $questionSetting->exam_mode)
-            ->where('exam_type', $questionSetting->exam_type)
-            ->where('exam_category', $questionSetting->exam_category)
-            ->where('noofquestion', $noOfQuestions)
-            ->first();
-
-        if (!$studentAnswers) {
-            return false;
-        }
-
-        $correctCount = 0;
-
-        for ($i = 1; $i <= $noOfQuestions; $i++) {
-
-            $Akey = 'A' . $i;
-            $OKkey = 'OK' . $i;
-
-            $questionNumber = $cbtEvaluation->$Akey ?? null;
-
-            if (!$questionNumber || !isset($questions[$questionNumber])) {
-                continue;
+            if (!$cbtEvaluation) {
+                return false;
             }
 
-            $correctAnswer = strtoupper(trim($questions[$questionNumber]->answer));
-            $studentAnswer = strtoupper(trim($studentAnswers->$OKkey ?? ''));
+            // 2. Retrieve student responses
+            $studentAnswers = CbtEvaluation2::where($conditions)
+                ->first();
 
-            if ($studentAnswer === $correctAnswer) {
-                $correctCount++;
+            if (!$studentAnswers) {
+                return false;
             }
-        }
 
-        $studentData->update(['login_status' => 2]);
+            // 3. Retrieve the student's existing answer key
+            $correctAnswers = CbtEvaluation1::where($conditions)
+                ->lockForUpdate()
+                ->first();
 
-        $cbtEvaluation->update([
-            'examstatus' => 2,
-            'correct'    => $correctCount,
-            'wrong'      => $noOfQuestions - $correctCount,
-        ]);
+            // Do not create a partial answer-key record
+            // without confirming all randomized questions.
+            $correctAnswerData = [];
+            $correctCount = 0;
 
-        return true;
+            for ($i = 1; $i <= $noOfQuestions; $i++) {
+
+                $Akey = 'A' . $i;
+                $OKkey = 'OK' . $i;
+
+                // Actual randomized question number
+                $questionNumber = $cbtEvaluation->{$Akey};
+
+                if (
+                    $questionNumber === null ||
+                    $questionNumber === '' ||
+                    !isset($questions[$questionNumber])
+                ) {
+                    Log::warning('CBT recomputation skipped: missing question', [
+                        'studentno' => $studentData->admission_no,
+                        'position' => $i,
+                        'question_no' => $questionNumber,
+                    ]);
+
+                    return false;
+                }
+
+                // Correct answer from question_singles
+                $correctAnswer = strtoupper(
+                    trim((string) $questions[$questionNumber]->answer)
+                );
+
+                // Avoid computing against missing answer keys
+                if ($correctAnswer === '') {
+                    Log::warning('CBT recomputation skipped: empty correct answer', [
+                        'studentno' => $studentData->admission_no,
+                        'position' => $i,
+                        'question_no' => $questionNumber,
+                    ]);
+
+                    return false;
+                }
+
+                // Save answer to the same examination position
+                $correctAnswerData[$OKkey] = $correctAnswer;
+
+                // Actual answer submitted by student
+                $studentAnswer = strtoupper(
+                    trim((string) ($studentAnswers->{$OKkey} ?? ''))
+                );
+
+                // Blank student answers must never count as correct
+                if (
+                    $studentAnswer !== '' &&
+                    $studentAnswer === $correctAnswer
+                ) {
+                    $correctCount++;
+                }
+            }
+
+            // 4. Update or create this student's correct-answer record
+            if (!$correctAnswers) {
+
+                $correctAnswers = new CbtEvaluation1();
+
+                foreach ($conditions as $column => $value) {
+                    $correctAnswers->{$column} = $value;
+                }
+
+                $correctAnswers->studentname =
+                    $cbtEvaluation->studentname;
+            }
+
+            foreach ($correctAnswerData as $column => $value) {
+                $correctAnswers->{$column} = $value;
+            }
+
+            $correctAnswers->save();
+
+            // 5. Update score and examination status
+            $cbtEvaluation->correct = $correctCount;
+            $cbtEvaluation->wrong = $noOfQuestions - $correctCount;
+            $cbtEvaluation->examstatus = 2;
+            $cbtEvaluation->save();
+
+            // 6. Update student login status
+            $studentData->login_status = 2;
+            $studentData->save();
+
+            return true;
+        });
     }
 
 
